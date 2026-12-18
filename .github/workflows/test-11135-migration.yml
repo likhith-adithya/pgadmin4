@@ -1,0 +1,95 @@
+name: Test issue 11135 migration
+on:
+  push:
+    branches: [test/pgadmin-11135-migration]
+permissions:
+  contents: read
+jobs:
+  migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: migration_test
+          POSTGRES_DB: migration_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 3360de8fc5d3c5445ba2928e7a0fb2a0da502514
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install test dependencies
+        run: python -m pip install sqlalchemy alembic "psycopg[binary]" pycodestyle
+      - name: Check style and compile
+        run: |
+          python -m py_compile web/pgadmin/model/__init__.py web/migrations/versions/widen_user_preferences_value_.py web/pgadmin/utils/tests/test_user_preference_migration.py
+          pycodestyle --config=.pycodestyle web/pgadmin/model/__init__.py web/migrations/versions/widen_user_preferences_value_.py web/pgadmin/utils/tests/test_user_preference_migration.py
+      - name: Verify live PostgreSQL and SQLite migrations
+        run: |
+          python - <<'PY'
+          import importlib.util
+          import json
+          import sqlalchemy as sa
+          from alembic.migration import MigrationContext
+          from alembic.operations import Operations
+          from sqlalchemy.exc import DataError
+
+          spec = importlib.util.spec_from_file_location(
+              'migration', 'web/migrations/versions/widen_user_preferences_value_.py')
+          migration = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(migration)
+
+          def entry(major):
+              return {'version': str(major * 10000),
+                      'next_major_version': str((major + 1) * 10000),
+                      'serverType': f'PostgreSQL {major}',
+                      'binaryPath': None, 'isDefault': False}
+
+          old = [dict(entry(n), cid=f'nn{n}206') for n in range(13, 19)]
+          old[0]['binaryPath'] = '/nix/store/' + 'a' * 44 + '-postgresql/bin'
+          old[0]['isDefault'] = True
+          old_json = json.dumps(old)
+          new_json = json.dumps(old + [entry(19)])
+          assert len(old_json) <= 1024 < len(new_json)
+
+          for url in ('sqlite://', 'postgresql+psycopg://postgres:migration_test@localhost:5432/migration_test'):
+              engine = sa.create_engine(url)
+              with engine.begin() as conn:
+                  conn.execute(sa.text('CREATE TABLE preferences (id INTEGER PRIMARY KEY)'))
+                  conn.execute(sa.text('CREATE TABLE "user" (id INTEGER PRIMARY KEY)'))
+                  conn.execute(sa.text('INSERT INTO preferences VALUES (1)'))
+                  conn.execute(sa.text('INSERT INTO "user" VALUES (1)'))
+                  conn.execute(sa.text('CREATE TABLE user_preferences (pid INTEGER NOT NULL REFERENCES preferences(id), uid INTEGER NOT NULL REFERENCES "user"(id), value VARCHAR(1024) NOT NULL, PRIMARY KEY(pid, uid))'))
+                  conn.execute(sa.text('INSERT INTO user_preferences VALUES (1, 1, :value)'), {'value': old_json})
+                  if engine.dialect.name == 'postgresql':
+                      try:
+                          with conn.begin_nested():
+                              conn.execute(sa.text('UPDATE user_preferences SET value=:value'), {'value': new_json})
+                      except DataError as error:
+                          assert error.orig.sqlstate == '22001', error
+                      else:
+                          raise AssertionError('Expected PostgreSQL truncation before migration')
+                  with Operations.context(MigrationContext.configure(conn)):
+                      migration.upgrade()
+                  inspector = sa.inspect(conn)
+                  column = next(c for c in inspector.get_columns('user_preferences') if c['name'] == 'value')
+                  assert isinstance(column['type'], sa.Text) and not column['nullable'], column
+                  assert inspector.get_pk_constraint('user_preferences')['constrained_columns'] == ['pid', 'uid']
+                  assert set(fk['referred_table'] for fk in inspector.get_foreign_keys('user_preferences')) == {'preferences', 'user'}
+                  assert conn.execute(sa.text('SELECT value FROM user_preferences')).scalar_one() == old_json
+                  conn.execute(sa.text('UPDATE user_preferences SET value=:value'), {'value': new_json})
+                  assert conn.execute(sa.text('SELECT value FROM user_preferences')).scalar_one() == new_json
+                  print(f'PASS: {engine.dialect.name}: data, composite primary key, foreign keys and long JSON preserved ({len(new_json)} characters)')
+              engine.dispose()
+          PY
